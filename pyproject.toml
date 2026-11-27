@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edupilot-ai"
+version = "0.1.0"
+description = "EduPilot AI school operations assistant foundation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14,<2.0",
+    "fastapi>=0.115,<1.0",
+    "openai>=1.55,<3.0",
+    "PyJWT[crypto]>=2.10,<3.0",
+    "psycopg[binary]>=3.2,<4.0",
+    "pydantic-settings>=2.6,<3.0",
+    "sqlalchemy>=2.0,<3.0",
+    "uvicorn[standard]>=0.32,<1.0",
+]
+
+[project.scripts]
+edupilot-provision-school = "edupilot_api.provisioning:main"
+edupilot-provision-user = "edupilot_api.provisioning:provision_user_main"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.16.2,<3.0",
+    "mypy>=1.13,<2.0",
+    "pytest>=8.3,<9.0",
+    "ruff>=0.8,<1.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "backend/src"}
+
+[tool.setuptools.packages.find]
+where = ["backend/src"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+pythonpath = ["backend/src"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["backend/src", "backend/tests"]
+# Keep the applied initial revision byte-stable; new migration revisions remain checked.
+extend-exclude = ["backend/migrations/versions/002db223a640_initial_school_operations_schema.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "backend/src"
+packages = ["edupilot_api"]
+strict = true
+warn_unreachable = true
+
+[tool.pyright]
+pythonVersion = "3.12"
+extraPaths = ["backend/src"]
