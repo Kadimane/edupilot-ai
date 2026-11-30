@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     database_password: SecretStr
     database_name: str = "edupilot"
     database_host: str = "localhost"
-    database_port: int = 5432
+    database_port: int = 5434
     log_level: str = "INFO"
     oidc_issuer: str | None = None
     oidc_audience: str | None = None

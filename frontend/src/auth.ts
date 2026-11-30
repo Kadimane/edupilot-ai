@@ -2,11 +2,18 @@ interface OidcMetadata {
   issuer: string;
   authorization_endpoint: string;
   token_endpoint: string;
+  end_session_endpoint?: string;
 }
 
 interface TokenResponse {
   access_token: string;
   token_type: string;
+  id_token: string;
+}
+
+export interface OidcSession {
+  accessToken: string;
+  idToken: string;
 }
 
 interface OidcSettings {
@@ -19,6 +26,7 @@ interface OidcSettings {
 
 const stateKey = "edupilot.oidc.state";
 const verifierKey = "edupilot.oidc.verifier";
+let callbackExchange: { url: string; result: Promise<OidcSession | null> } | null = null;
 
 export class OidcSetupError extends Error {
   constructor(message: string) {
@@ -75,7 +83,34 @@ async function loadMetadata(settings: OidcSettings): Promise<OidcMetadata> {
   if (authorizationEndpoint.protocol !== "https:" || tokenEndpoint.protocol !== "https:") {
     throw new OidcSetupError("OIDC authorization and token endpoints must use HTTPS.");
   }
+  if ("end_session_endpoint" in metadata && metadata.end_session_endpoint !== undefined) {
+    if (typeof metadata.end_session_endpoint !== "string") {
+      throw new OidcSetupError("The OIDC provider returned an invalid logout endpoint.");
+    }
+    if (new URL(metadata.end_session_endpoint).protocol !== "https:") {
+      throw new OidcSetupError("The OIDC logout endpoint must use HTTPS.");
+    }
+  }
   return metadata as OidcMetadata;
+}
+
+export function createLogoutUrl(
+  metadata: OidcMetadata,
+  settings: OidcSettings,
+  idToken: string,
+): string {
+  if (!metadata.end_session_endpoint) {
+    throw new OidcSetupError("The OIDC provider does not support sign-out.");
+  }
+  const logout = new URL(metadata.end_session_endpoint);
+  logout.searchParams.set("client_id", settings.clientId);
+  logout.searchParams.set("id_token_hint", idToken);
+  logout.searchParams.set("post_logout_redirect_uri", settings.redirectUri);
+  return logout.toString();
+}
+
+function clearCallbackUrl(): void {
+  window.history.replaceState({}, "", window.location.pathname);
 }
 
 function randomVerifier(): string {
@@ -116,14 +151,23 @@ export async function beginSignIn(): Promise<void> {
   window.location.assign(authorize.toString());
 }
 
-export async function completeSignIn(): Promise<string | null> {
+export function completeSignIn(): Promise<OidcSession | null> {
+  const callbackUrl = window.location.href;
+  const query = new URLSearchParams(window.location.search);
+  if (!query.has("code") && !query.has("error")) return Promise.resolve(null);
+  if (callbackExchange?.url === callbackUrl) return callbackExchange.result;
+  const result = Promise.resolve().then(completeSignInCallback);
+  callbackExchange = { url: callbackUrl, result };
+  return result;
+}
+
+async function completeSignInCallback(): Promise<OidcSession> {
   const query = new URLSearchParams(window.location.search);
   const code = query.get("code");
   const providerError = query.get("error");
-  if (!code && !providerError) return null;
   if (providerError) {
     const description = query.get("error_description");
-    window.history.replaceState({}, "", window.location.pathname);
+    clearCallbackUrl();
     sessionStorage.removeItem(stateKey);
     sessionStorage.removeItem(verifierKey);
     throw new OidcSetupError(description || "The OIDC provider could not sign you in.");
@@ -136,6 +180,7 @@ export async function completeSignIn(): Promise<string | null> {
   sessionStorage.removeItem(stateKey);
   sessionStorage.removeItem(verifierKey);
   if (!state || !verifier || query.get("state") !== state) {
+    clearCallbackUrl();
     throw new OidcSetupError("The OIDC sign-in state could not be verified. Please try again.");
   }
 
@@ -151,7 +196,7 @@ export async function completeSignIn(): Promise<string | null> {
       code_verifier: verifier,
     }),
   });
-  window.history.replaceState({}, "", window.location.pathname);
+  clearCallbackUrl();
   if (!response.ok) {
     throw new OidcSetupError(`OIDC token exchange failed (${response.status}).`);
   }
@@ -164,9 +209,22 @@ export async function completeSignIn(): Promise<string | null> {
     !token.access_token ||
     !("token_type" in token) ||
     typeof token.token_type !== "string" ||
-    token.token_type.toLowerCase() !== "bearer"
+    token.token_type.toLowerCase() !== "bearer" ||
+    !("id_token" in token) ||
+    typeof token.id_token !== "string" ||
+    !token.id_token
   ) {
-    throw new OidcSetupError("The OIDC provider did not return a bearer access token.");
+    throw new OidcSetupError("The OIDC provider did not return a valid sign-in session.");
   }
-  return (token as TokenResponse).access_token;
+  const session = token as TokenResponse;
+  return { accessToken: session.access_token, idToken: session.id_token };
+}
+
+export async function beginSignOut(idToken: string): Promise<void> {
+  const settings = oidcSettings();
+  if (!settings) {
+    throw new OidcSetupError("OIDC frontend configuration is incomplete.");
+  }
+  const metadata = await loadMetadata(settings);
+  window.location.assign(createLogoutUrl(metadata, settings, idToken));
 }

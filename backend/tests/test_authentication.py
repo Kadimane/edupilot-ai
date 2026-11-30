@@ -102,6 +102,8 @@ def test_oidc_fails_closed_when_configuration_is_incomplete() -> None:
     settings = Settings(
         database_password=SecretStr("test-only"),
         oidc_issuer="https://identity.example/",
+        oidc_audience=None,
+        oidc_jwks_url=None,
     )
 
     with pytest.raises(AuthenticationUnavailable):
@@ -111,7 +113,13 @@ def test_oidc_fails_closed_when_configuration_is_incomplete() -> None:
 def test_protected_routes_fail_closed_without_oidc_configuration() -> None:
     engine = create_engine("sqlite://")
     application = create_app(
-        settings=Settings(database_password=SecretStr("test-only")), database_engine=engine
+        settings=Settings(
+            database_password=SecretStr("test-only"),
+            oidc_issuer=None,
+            oidc_audience=None,
+            oidc_jwks_url=None,
+        ),
+        database_engine=engine,
     )
     with TestClient(application) as client:
         response = client.get("/schools")

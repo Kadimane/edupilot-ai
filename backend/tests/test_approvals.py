@@ -1,6 +1,7 @@
 """Synthetic tests for the school-scoped approval workflow."""
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import Iterator, Sequence
 from datetime import date
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from sqlalchemy import Engine, create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from edupilot_api.ai import AIProviderError, AIResponse, AIToolCall
 from edupilot_api.config import Settings
 from edupilot_api.dependencies import get_current_user
 from edupilot_api.main import create_app
@@ -26,8 +28,9 @@ from edupilot_api.models import (
     Student,
     User,
 )
-from edupilot_api.schemas import ApprovalRequestCreate
+from edupilot_api.schemas import AIChatRequest, ApprovalRequestCreate
 from edupilot_api.services import approvals
+from edupilot_api.services.ai_assistant import answer_question
 
 DB_TABLES = (
     School.__table__,
@@ -168,6 +171,133 @@ def create_student_deactivation(
             ),
         )
         return request.id
+
+
+class ProposalProvider:
+    model = "test-model"
+
+    def __init__(
+        self,
+        *,
+        fail_after_proposal: bool = False,
+        invalid_tool_after_proposal: bool = False,
+    ) -> None:
+        self.call_number = 0
+        self.fail_after_proposal = fail_after_proposal
+        self.invalid_tool_after_proposal = invalid_tool_after_proposal
+
+    async def complete(
+        self,
+        messages: Sequence[dict[str, object]],
+        tools: Sequence[dict[str, object]],
+    ) -> AIResponse:
+        self.call_number += 1
+        if self.call_number == 1:
+            return AIResponse(
+                content=None,
+                tool_calls=(
+                    AIToolCall(
+                        id="search",
+                        name="search_students",
+                        arguments='{"query":"Synthetic Student A"}',
+                    ),
+                ),
+            )
+        if self.call_number == 2:
+            return AIResponse(
+                content=None,
+                tool_calls=(
+                    AIToolCall(
+                        id="proposal",
+                        name="propose_approval_request",
+                        arguments=(
+                            '{"action":"student_deactivation","target_id":null,'
+                            '"student_ref":"student_1","role":null,"status":null,'
+                            '"end_date":null}'
+                        ),
+                    ),
+                ),
+            )
+        if self.fail_after_proposal:
+            raise AIProviderError("synthetic provider failure")
+        if self.invalid_tool_after_proposal:
+            return AIResponse(
+                content=None,
+                tool_calls=(
+                    AIToolCall(
+                        id="invalid",
+                        name="delete_student",
+                        arguments='{"student_id":"forbidden"}',
+                    ),
+                ),
+            )
+        return AIResponse(content="Pending approval requested.", tool_calls=())
+
+
+def test_ai_proposal_and_audit_commit_together_after_final_response(
+    approval_database: tuple[Engine, sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    _, factory, world = approval_database
+    answer = asyncio.run(
+        answer_question(
+            ProposalProvider(),  # type: ignore[arg-type]
+            factory,
+            world["school_a"],
+            world["requester"],
+            AIChatRequest(message="Please request student deactivation."),
+        )
+    )
+
+    assert answer == "Pending approval requested."
+    with factory() as session:
+        proposals = list(session.scalars(select(ApprovalRequest)))
+        events = list(session.scalars(select(ApprovalAuditEvent)))
+    assert len(proposals) == 1
+    assert proposals[0].status == "pending"
+    assert len(events) == 1
+    assert events[0].approval_request_id == proposals[0].id
+    assert events[0].event == "request_created"
+
+
+def test_ai_provider_failure_rolls_back_proposal_and_audit_together(
+    approval_database: tuple[Engine, sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    _, factory, world = approval_database
+
+    with pytest.raises(AIProviderError):
+        asyncio.run(
+            answer_question(
+                ProposalProvider(fail_after_proposal=True),  # type: ignore[arg-type]
+                factory,
+                world["school_a"],
+                world["requester"],
+                AIChatRequest(message="Please request student deactivation."),
+            )
+        )
+
+    with factory() as session:
+        assert session.scalar(select(ApprovalRequest.id)) is None
+        assert session.scalar(select(ApprovalAuditEvent.id)) is None
+
+
+def test_ai_subsequent_invalid_tool_rolls_back_proposal_and_audit_together(
+    approval_database: tuple[Engine, sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    _, factory, world = approval_database
+    answer = asyncio.run(
+        answer_question(
+            ProposalProvider(invalid_tool_after_proposal=True),  # type: ignore[arg-type]
+            factory,
+            world["school_a"],
+            world["requester"],
+            AIChatRequest(message="Please request student deactivation."),
+        )
+    )
+
+    assert "authorized school reads" in answer
+    with factory() as session:
+        assert session.scalar(select(ApprovalRequest.id)) is None
+        assert session.scalar(select(ApprovalAuditEvent.id)) is None
 
 
 def test_approval_api_gates_membership_role_change_and_executes_as_admin(

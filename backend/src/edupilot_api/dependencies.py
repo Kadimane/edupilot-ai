@@ -1,5 +1,6 @@
 """Shared authentication and school authorization dependencies."""
 
+from dataclasses import dataclass
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
@@ -13,6 +14,14 @@ from edupilot_api.authentication import (
 )
 from edupilot_api.database import get_database_session
 from edupilot_api.models import School, SchoolMembership, User
+
+
+@dataclass(frozen=True, slots=True)
+class AISchoolContext:
+    """Minimal verified identity context for an AI request."""
+
+    user_id: UUID
+    school_id: UUID
 
 
 def get_current_user(
@@ -82,6 +91,15 @@ def require_school_membership(
     if membership is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="School not found")
     return membership
+
+
+def require_ai_school_context(school_id: UUID, request: Request) -> AISchoolContext:
+    """Authenticate and authorize an AI request, then close its session before provider I/O."""
+    factory = request.app.state.session_factory
+    with factory() as session, session.begin():
+        user = get_current_user(request, session)
+        require_school_membership(school_id, session, user)
+        return AISchoolContext(user_id=user.id, school_id=school_id)
 
 
 def require_school_admin(

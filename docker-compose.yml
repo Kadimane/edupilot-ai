@@ -19,7 +19,7 @@ services:
       AI_MODEL: ${AI_MODEL:-gpt-4o-mini}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
     ports:
-      - "127.0.0.1:${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8001}:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -44,8 +44,9 @@ services:
       POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?Set DATABASE_PASSWORD in your local .env file}
       POSTGRES_DB: ${DATABASE_NAME:-edupilot}
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
+
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test:
@@ -55,6 +56,20 @@ services:
       timeout: 3s
       retries: 10
       start_period: 5s
+    restart: unless-stopped
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.3
+    command: start-dev --https-certificate-file=/opt/keycloak/conf/server.crt.pem --https-certificate-key-file=/opt/keycloak/conf/server.key.pem
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?Set KEYCLOAK_ADMIN_PASSWORD in .env}
+      KC_HOSTNAME: https://localhost:8443
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./certs/localhost+2.pem:/opt/keycloak/conf/server.crt.pem:ro
+      - ./certs/localhost+2-key.pem:/opt/keycloak/conf/server.key.pem:ro
     restart: unless-stopped
 
 volumes:

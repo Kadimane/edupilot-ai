@@ -37,17 +37,18 @@ with `npm ci` from `frontend/`.
 cp .env.example .env
 ```
 
-Replace the placeholder `DATABASE_PASSWORD` in the ignored `.env` with a
-locally chosen password. The same value is used by PostgreSQL and the API.
-Never put production credentials in `.env.example` or commit a real `.env`.
-If the password contains `$`, use a single-quoted value in `.env` so Compose
-does not interpolate it.
+Replace the `DATABASE_PASSWORD` and `KEYCLOAK_ADMIN_PASSWORD` placeholders in
+the ignored `.env` with separate, locally chosen passwords. The Keycloak value
+sets the local Admin Console password for the `admin` account. Never put
+production credentials in `.env.example` or commit a real `.env`. If a password
+contains `$`, use a single-quoted value in `.env` so Compose does not
+interpolate it.
 
 Install dependencies and run the API:
 
 ```bash
 uv sync --frozen
-uv run uvicorn edupilot_api.main:app --app-dir backend/src --reload
+uv run uvicorn edupilot_api.main:app --app-dir backend/src --reload --port 8001
 ```
 
 The local application expects a reachable PostgreSQL instance at the configured
@@ -57,13 +58,24 @@ The command is not part of API startup.
 
 ## Docker Compose
 
-Start the API and PostgreSQL:
+Start PostgreSQL and local HTTPS Keycloak:
 
 ```bash
-docker compose up --build
+mkdir -p certs
+mkcert -install
+mkcert -cert-file certs/localhost+2.pem -key-file certs/localhost+2-key.pem localhost 127.0.0.1 ::1 keycloak
+docker compose up -d db keycloak
 ```
 
-The API is bound to `127.0.0.1:8000` by default. PostgreSQL uses the pinned
+Install `mkcert` using your operating system's package instructions first. These
+commands create the certificate files at the paths mounted by Compose and add
+the local CA to the host trust store. Keep `localhost+2-key.pem` and the mkcert
+CA private key on your machine; never commit or share private keys. The
+certificate files are intentionally ignored by Git.
+
+Run the API on the host with the local Keycloak JWKS endpoint configured in
+`.env`; the API is bound to `127.0.0.1:8001`. Running it on the host preserves
+TLS hostname verification for `https://localhost:8443`. PostgreSQL uses the pinned
 `postgres:16-alpine` image, a persistent named volume, and a `pg_isready` check.
 The API waits for PostgreSQL health and has its own readiness health check.
 
@@ -74,6 +86,18 @@ docker compose ps
 docker compose logs -f api
 docker compose down
 ```
+
+For an API running on the host, use `https://localhost:8443` for both
+`OIDC_ISSUER` and `OIDC_JWKS_URL`; this matches Keycloak's configured public
+hostname. Inside Docker Compose, `localhost` means the API container itself.
+The Keycloak service address is `https://keycloak:8443`; use it for
+`OIDC_JWKS_URL` from the container, while keeping `OIDC_ISSUER` equal to the
+issuer in Keycloak's tokens (currently `https://localhost:8443/realms/edupilot`).
+The certificate must include `keycloak` as a subject alternative name, and the
+mkcert CA must be trusted inside the API container. The current Compose API
+service does not mount that CA, so the documented out-of-box setup runs the API
+on the host. Do not start the containerized API with the host's default JWKS
+URL; it needs the additional certificate trust setup first.
 
 `docker compose down` preserves the database volume. Removing persistent data
 requires an explicit volume-removal command; do this only when local data can be
@@ -89,9 +113,9 @@ The client must be allowed to request the API audience configured in
 `OIDC_AUDIENCE`. Configure discovery and token-endpoint CORS for the local
 frontend origin if the provider requires it.
 
-Set `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL`, and (if using the AI
-assistant) `AI_API_KEY` in the ignored root `.env`. Then configure the browser
-client:
+The root `.env.example` contains local Keycloak issuer, API audience, JWKS, and
+password placeholders. Keep the OIDC values aligned with the realm. Configure
+the browser client:
 
 ```bash
 cp frontend/.env.example frontend/.env
@@ -102,23 +126,45 @@ Set `VITE_OIDC_ISSUER`, `VITE_OIDC_CLIENT_ID`, and `VITE_OIDC_AUDIENCE` in
 frontend uses a transient PKCE verifier during sign-in and keeps the access
 token in memory only; refresh the page or sign out to clear the session.
 
+### One-time Keycloak setup
+
+In the `edupilot` realm, configure `edupilot-frontend` as a public OpenID
+Connect client: turn client authentication off, enable Standard Flow, require
+PKCE with `S256`, and leave Direct Access Grants off. Register
+`http://localhost:5173` as both a valid redirect URI and a valid post-logout
+redirect URI, and add the exact origin `http://localhost:5173` to Web Origins.
+
+Keycloak does not turn the `VITE_OIDC_AUDIENCE` value into a token claim by
+itself. Add an Audience protocol mapper to this client (or a default client
+scope assigned to it) with custom audience `edupilot-api` and “Add to access
+token” enabled. The API rejects tokens whose signed `aud` claim does not
+include `edupilot-api`.
+
+Create a local Keycloak user through the Admin Console and set that user's
+password there; do not put a user password in this repository or provisioning
+command. Copy the user's Keycloak ID (the OIDC `sub`) and use it in the
+operator provisioning command below. Provisioning creates the school and first
+`school_admin` membership in PostgreSQL; it does not create or authenticate a
+Keycloak account.
+
 Start the full local application in this order. The database migration is an
 explicit operator command, not part of application startup:
 
 ```bash
 cp .env.example .env
-# Set DATABASE_PASSWORD and the OIDC/AI settings in .env.
+# Replace DATABASE_PASSWORD and KEYCLOAK_ADMIN_PASSWORD with local-only values.
+# Configure AI_API_KEY only if you want live AI responses.
 uv sync --frozen
-docker compose up -d db
-DATABASE_PORT=5433 uv run alembic upgrade head
-docker compose up --build -d api
+docker compose up -d db keycloak
+DATABASE_PORT=5434 uv run alembic upgrade head
+uv run uvicorn edupilot_api.main:app --app-dir backend/src --host 127.0.0.1 --port 8001
 cd frontend
 npm ci
 npm run dev -- --host 127.0.0.1
 ```
 
 The frontend's default `/api` URL is proxied by Vite to
-`http://127.0.0.1:8000`; set `VITE_API_PROXY_TARGET` to override that local
+`http://127.0.0.1:8001`; set `VITE_API_PROXY_TARGET` to override that local
 target. For a separately hosted frontend, set `VITE_API_BASE_URL` to the API
 origin and set the comma-separated `CORS_ALLOWED_ORIGINS` in the root `.env`
 to the exact browser origin(s). CORS does not enable credentials or bypass
@@ -151,12 +197,40 @@ uv run pytest
 ```
 
 The test suite uses a mocked database connectivity check for readiness cases,
-while PostgreSQL integration tests use a unique temporary schema inside the
-database named by `TEST_DATABASE_URL`. The integration fixture accepts only a
-PostgreSQL database named `test` or ending in `_test`. CI starts a disposable
-PostgreSQL 16 service for these tests. The suite also covers OIDC claim
-validation, auth fail-closed behavior, database constraints, tenant scope,
-health behavior, request IDs, settings, and URL credential encoding.
+while PostgreSQL integration tests use a unique schema in a strictly
+allowlisted test database. Locally, the fixture accepts only
+`127.0.0.1:55439/edupilot_ai_test` with user `edupilot_test`; in GitHub Actions,
+it accepts only the job's `127.0.0.1:5432/edupilot_test` service with the same
+test user. It rejects all other targets before connecting. Use a disposable
+PostgreSQL instance with test-only credentials; never point `TEST_DATABASE_URL`
+at development or production. The fixture does not drop its schemas, so the
+local test instance must use temporary storage and be stopped after the run.
+For a local isolated run:
+
+```bash
+set -eu
+TEST_DB_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+docker run --rm -d --name edupilot-ai-pg-test \
+  --publish 127.0.0.1:55439:5432 \
+  --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=512m \
+  --env POSTGRES_USER=edupilot_test \
+  --env "POSTGRES_PASSWORD=$TEST_DB_PASSWORD" \
+  --env POSTGRES_DB=edupilot_ai_test \
+  postgres:16-alpine
+cleanup() { docker stop edupilot-ai-pg-test >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+for attempt in $(seq 1 30); do
+  if docker exec edupilot-ai-pg-test pg_isready -U edupilot_test -d edupilot_ai_test >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+docker exec edupilot-ai-pg-test pg_isready -U edupilot_test -d edupilot_ai_test >/dev/null
+TEST_DATABASE_URL="postgresql+psycopg://edupilot_test:${TEST_DB_PASSWORD}@127.0.0.1:55439/edupilot_ai_test" \
+  uv run pytest backend/tests/test_postgres_integration.py
+```
+
+CI starts its own disposable PostgreSQL 16 service. The suite also covers OIDC
+claim validation, auth fail-closed behavior, database constraints, tenant
+scope, health behavior, request IDs, settings, and URL credential encoding.
 
 ## Configuration
 
@@ -164,10 +238,11 @@ health behavior, request IDs, settings, and URL credential encoding.
 |---|---:|---|
 | `DATABASE_USER` | `edupilot` | PostgreSQL username |
 | `DATABASE_PASSWORD` | Required | Local PostgreSQL password; store in ignored `.env` |
+| `KEYCLOAK_ADMIN_PASSWORD` | Required for Compose Keycloak | Local-only bootstrap password for the Keycloak `admin` account |
 | `DATABASE_NAME` | `edupilot` | PostgreSQL database name |
 | `DATABASE_HOST` | `localhost` | PostgreSQL hostname (Compose overrides to `db`) |
-| `DATABASE_PORT` | `5432` | PostgreSQL port |
-| `API_PORT` | `8000` | Host port for the API in Compose |
+| `DATABASE_PORT` | `5434` | PostgreSQL host port |
+| `API_PORT` | `8001` | Host port for the API in Compose |
 | `LOG_LEVEL` | `INFO` | Python logging level |
 | `OIDC_ISSUER` | unset | Exact trusted OIDC issuer; required for protected routes |
 | `OIDC_AUDIENCE` | unset | API audience expected in access tokens |
@@ -280,23 +355,19 @@ requests remain in history. The approval model and audit table are introduced
 by Alembic revision `d8e41f69c302`; review it and apply explicitly with
 `uv run alembic upgrade head`.
 
-To run locally, set the database password, trusted OIDC issuer/audience/JWKS,
-`AI_PROVIDER`, `AI_API_KEY`, and `AI_MODEL` in the ignored `.env` file. The
-Compose API container receives both OIDC and AI settings. Start and migrate the
-local database, then start the API:
-
-```bash
-uv sync --frozen
-docker compose up -d db
-DATABASE_PORT=5433 uv run alembic upgrade head
-docker compose up --build -d api
-```
+For the supported host-based run, set the local database and Keycloak passwords
+in `.env`, then follow the complete local run sequence above. If you run the API
+inside Compose, use `https://keycloak:8443/realms/edupilot/protocol/openid-connect/certs`
+for `OIDC_JWKS_URL`, keep `OIDC_ISSUER` matched to the issuer in tokens, and
+configure the API container to trust the local certificate CA. The default
+Compose setup does not mount that CA, so the host-based API command is the
+ready-to-run option.
 
 Provision an administrator using the subject asserted by your trusted OIDC
 provider (replace the sample values):
 
 ```bash
-DATABASE_PORT=5433 uv run edupilot-provision-school \
+DATABASE_PORT=5434 uv run edupilot-provision-school \
   --slug demo-school \
   --school-name "Demo School" \
   --admin-email admin@example.test \
@@ -310,7 +381,7 @@ Obtain a valid bearer token from that OIDC provider and the school ID from
 ```bash
 ACCESS_TOKEN='<valid OIDC access token>'
 SCHOOL_ID='<school ID>'
-curl "http://127.0.0.1:8000/schools/$SCHOOL_ID/ai/chat" \
+curl "http://127.0.0.1:8001/schools/$SCHOOL_ID/ai/chat" \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"message":"Summarize attendance for a student named Alex"}'

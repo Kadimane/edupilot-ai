@@ -62,7 +62,14 @@ def _active_membership(
         )
     )
     if lock:
-        query = query.with_for_update()
+        school = session.scalar(
+            select(School.id)
+            .where(School.id == school_id, School.is_active.is_(True))
+            .with_for_update()
+        )
+        if school is None:
+            return None
+        query = query.with_for_update(of=SchoolMembership)
     return session.scalar(query)
 
 

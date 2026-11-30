@@ -7,6 +7,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 request_id_context: ContextVar[str] = ContextVar("request_id", default="-")
+STRUCTURED_LOG_FIELDS = (
+    "model",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "provider_duration_ms",
+    "provider_call_number",
+    "assistant_duration_ms",
+    "outcome",
+    "error_type",
+)
 
 
 class RequestIdFilter(logging.Filter):
@@ -28,6 +39,9 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             "request_id": getattr(record, "request_id", "-"),
         }
+        for field in STRUCTURED_LOG_FIELDS:
+            if hasattr(record, field):
+                payload[field] = getattr(record, field)
         return json.dumps(payload, ensure_ascii=True)
 
 

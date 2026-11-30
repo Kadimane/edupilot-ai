@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "./api";
-import { beginSignIn, completeSignIn, oidcSettings } from "./auth";
+import { beginSignIn, beginSignOut, completeSignIn, oidcSettings } from "./auth";
 import { Approvals } from "./components/Approvals";
 import { Assistant } from "./components/Assistant";
 import { AuditHistory } from "./components/AuditHistory";
@@ -24,6 +24,7 @@ export default function App() {
   const [authState, setAuthState] = useState<AuthState>("checking");
   const [authError, setAuthError] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [idToken, setIdToken] = useState<string | null>(null);
   const [schools, setSchools] = useState<School[]>([]);
   const [schoolId, setSchoolId] = useState("");
   const [membership, setMembership] = useState<Membership | null>(null);
@@ -43,7 +44,8 @@ export default function App() {
         const accessToken = await completeSignIn();
         if (active) {
           if (accessToken) {
-            setToken(accessToken);
+            setToken(accessToken.accessToken);
+            setIdToken(accessToken.idToken);
             setAuthState("authenticated");
           } else {
             setAuthState("signed_out");
@@ -121,13 +123,22 @@ export default function App() {
   }
 
   function signOut() {
+    const sessionIdToken = idToken;
     setToken(null);
+    setIdToken(null);
     setSchools([]);
     setSchoolId("");
     setMembership(null);
     setScreen("dashboard");
     setAuthError(null);
     setAuthState(oidcSettings() ? "signed_out" : "setup");
+    sessionStorage.removeItem("edupilot.oidc.state");
+    sessionStorage.removeItem("edupilot.oidc.verifier");
+    if (sessionIdToken) {
+      void beginSignOut(sessionIdToken).catch((reason: unknown) => {
+        setAuthError(reason instanceof Error ? reason.message : "The organization sign-out could not complete.");
+      });
+    }
   }
 
   if (authState !== "authenticated" || !token) {
