@@ -13,7 +13,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select, text, update
+from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,14 +22,17 @@ from sqlalchemy.schema import CreateSchema
 from edupilot_api.ai import AIProviderError, AIResponse, AIToolCall
 from edupilot_api.config import Settings
 from edupilot_api.dependencies import get_current_user
+from edupilot_api.dev_seed import SCHOOL_SLUG, USERS, seed
 from edupilot_api.main import create_app
 from edupilot_api.models import (
     ApprovalAuditEvent,
     ApprovalRequest,
+    Assessment,
     AttendanceRecord,
     Base,
     Class,
     Enrollment,
+    Grade,
     School,
     SchoolMembership,
     Student,
@@ -104,6 +107,87 @@ def seed_tenants(session_factory: sessionmaker[Session]) -> tuple[User, School, 
         session.flush()
         session.expunge(user)
         return user, school_a, school_b
+
+
+def test_development_seed_is_idempotent_and_school_scoped(
+    postgres_schema: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    _, session_factory = postgres_schema
+    issuer = "https://identity.example.test/"
+    subjects = ("test-admin-subject", "test-maya-subject", "test-daniel-subject")
+    with session_factory() as session, session.begin():
+        seed(session, issuer, subjects)
+    with session_factory() as session, session.begin():
+        seed(session, issuer, subjects)
+    with (
+        session_factory() as session,
+        session.begin(),
+        pytest.raises(ValueError, match="does not match the seed identity"),
+    ):
+        seed(session, issuer, ("conflicting-admin-subject", *subjects[1:]))
+
+    with session_factory() as session:
+        school = session.scalar(select(School).where(School.slug == SCHOOL_SLUG))
+        assert school is not None
+        assert school.name == "Willow Creek Academy"
+        memberships = list(
+            session.scalars(select(SchoolMembership).where(SchoolMembership.school_id == school.id))
+        )
+        assert len(memberships) == len(USERS) == 3
+        assert {membership.role for membership in memberships} == {"school_admin", "teacher"}
+        assert {
+            membership.user.email: membership.user.oidc_subject for membership in memberships
+        } == {
+            "admin@willow-creek.example.test": "test-admin-subject",
+            "maya@willow-creek.example.test": "test-maya-subject",
+            "daniel@willow-creek.example.test": "test-daniel-subject",
+        }
+        classes = list(session.scalars(select(Class).where(Class.school_id == school.id)))
+        assert len(classes) == 3
+        assert {
+            class_.class_identifier: class_.teacher_membership.user.email for class_ in classes
+        } == {
+            "G5-A": "maya@willow-creek.example.test",
+            "G5-B": "daniel@willow-creek.example.test",
+            "G6-A": "maya@willow-creek.example.test",
+        }
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Student).where(Student.school_id == school.id)
+            )
+            == 15
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(Enrollment)
+                .where(Enrollment.school_id == school.id)
+            )
+            == 15
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(AttendanceRecord)
+                .where(AttendanceRecord.school_id == school.id)
+            )
+            == 15
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(Assessment)
+                .where(Assessment.school_id == school.id)
+            )
+            == 1
+        )
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Grade).where(Grade.school_id == school.id)
+            )
+            == 5
+        )
+        assert session.scalar(select(func.count()).select_from(User)) == 3
 
 
 def seed_ai_world(

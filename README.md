@@ -64,6 +64,7 @@ Start PostgreSQL and local HTTPS Keycloak:
 mkdir -p certs
 mkcert -install
 mkcert -cert-file certs/localhost+2.pem -key-file certs/localhost+2-key.pem localhost 127.0.0.1 ::1 keycloak
+export MKCERT_CAROOT="$(mkcert -CAROOT)"
 docker compose up -d db keycloak
 ```
 
@@ -88,16 +89,18 @@ docker compose down
 ```
 
 For an API running on the host, use `https://localhost:8443` for both
-`OIDC_ISSUER` and `OIDC_JWKS_URL`; this matches Keycloak's configured public
-hostname. Inside Docker Compose, `localhost` means the API container itself.
-The Keycloak service address is `https://keycloak:8443`; use it for
-`OIDC_JWKS_URL` from the container, while keeping `OIDC_ISSUER` equal to the
-issuer in Keycloak's tokens (currently `https://localhost:8443/realms/edupilot`).
-The certificate must include `keycloak` as a subject alternative name, and the
-mkcert CA must be trusted inside the API container. The current Compose API
-service does not mount that CA, so the documented out-of-box setup runs the API
-on the host. Do not start the containerized API with the host's default JWKS
-URL; it needs the additional certificate trust setup first.
+`OIDC_ISSUER` and `OIDC_JWKS_URL`. In Docker Compose, `localhost` means the API
+container itself. The Compose API therefore fetches signing keys from
+`https://keycloak:8443` while preserving the public issuer in tokens as
+`https://localhost:8443/realms/edupilot`. Compose mounts the mkcert root CA
+read-only and adds it to the API's system CA bundle, so normal TLS validation
+remains enabled. Set `MKCERT_CAROOT` to the output of `mkcert -CAROOT` before
+starting Compose if it is not already exported. The Keycloak certificate must
+include `keycloak` as a subject alternative name, as in the command above.
+
+To run the API in Compose, start all three services with
+`docker compose up -d db keycloak api`. The host-run API command below continues
+to use the public `localhost` JWKS endpoint configured for host access.
 
 `docker compose down` preserves the database volume. Removing persistent data
 requires an explicit volume-removal command; do this only when local data can be
@@ -374,6 +377,63 @@ DATABASE_PORT=5434 uv run edupilot-provision-school \
   --admin-issuer '<configured OIDC_ISSUER URL>' \
   --admin-subject '<OIDC subject>'
 ```
+
+### Development sample school
+
+After applying the reviewed migrations explicitly, run the development seed
+against a local database. The command requires an explicit development/test
+marker, a loopback database host, a recognized development database name, and
+`OIDC_ISSUER`. It reads connection settings from the process environment and
+does not load `.env`, apply migrations, or change records that conflict with
+its sample definitions.
+
+Set `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_NAME`, and `OIDC_ISSUER` in
+the shell first. The local Compose defaults are `edupilot` and
+`https://localhost:8443/realms/edupilot` for the database name and issuer. The
+seed command does not load `.env`.
+
+In the local Keycloak Admin Console at `https://localhost:8443`, select the
+existing `edupilot` realm. Under **Users**, create each account below using its
+email as its username and email address. Save the user, set its password under
+**Credentials**, then open its **Details** page and copy the generated **ID**.
+The API receives that Keycloak user ID as the OIDC `sub` claim. Use each
+account's actual ID; do not use its email or username as the subject.
+
+The sample identities are:
+
+| Role | Email | OIDC subject environment variable |
+|---|---|---|
+| School administrator | `admin@willow-creek.example.test` | `SEED_ADMIN_SUBJECT` |
+| Teacher | `maya@willow-creek.example.test` | `SEED_TEACHER_MAYA_SUBJECT` |
+| Teacher | `daniel@willow-creek.example.test` | `SEED_TEACHER_DANIEL_SUBJECT` |
+
+Export the three copied IDs in the shell where you will run the seed:
+
+```bash
+export SEED_ADMIN_SUBJECT='<copied administrator user ID>'
+export SEED_TEACHER_MAYA_SUBJECT='<copied Maya user ID>'
+export SEED_TEACHER_DANIEL_SUBJECT='<copied Daniel user ID>'
+```
+
+After configuring the local database and identity-provider environment
+variables, run the seed:
+
+```bash
+EDUPILOT_SEED_ENV=development \
+DATABASE_HOST=127.0.0.1 DATABASE_PORT=5434 DATABASE_NAME=edupilot \
+OIDC_ISSUER=https://localhost:8443/realms/edupilot \
+uv run edupilot-dev-seed
+```
+
+The command requires all three subject variables and fails before connecting
+if any is missing or blank. Do not put the database password in the command;
+keep it set in the shell environment.
+
+EduPilot authenticates through OIDC; its user model has no password field or
+password hashing. Set passwords in Keycloak to sign in. The seed creates one
+school, three classes, 15 students, enrollment, attendance, and a small
+gradebook. Re-running it is safe; conflicting existing sample records cause an
+error rather than being overwritten.
 
 Obtain a valid bearer token from that OIDC provider and the school ID from
 `GET /schools`, set them below, then call the assistant:

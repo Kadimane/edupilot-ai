@@ -1,6 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api } from "./api";
-import { beginSignIn, beginSignOut, completeSignIn, oidcSettings } from "./auth";
+import {
+  beginSignIn,
+  beginSignOut,
+  completeSignIn,
+  oidcSettings,
+  refreshAccessToken,
+} from "./auth";
 import { Approvals } from "./components/Approvals";
 import { Assistant } from "./components/Assistant";
 import { AuditHistory } from "./components/AuditHistory";
@@ -25,6 +31,8 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = useState<string | null>(null);
+  const [tokenExpiresAt, setTokenExpiresAt] = useState<number | null>(null);
   const [schools, setSchools] = useState<School[]>([]);
   const [schoolId, setSchoolId] = useState("");
   const [membership, setMembership] = useState<Membership | null>(null);
@@ -46,6 +54,8 @@ export default function App() {
           if (accessToken) {
             setToken(accessToken.accessToken);
             setIdToken(accessToken.idToken);
+            setRefreshToken(accessToken.refreshToken);
+            setTokenExpiresAt(accessToken.expiresAt);
             setAuthState("authenticated");
           } else {
             setAuthState("signed_out");
@@ -62,6 +72,37 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!refreshToken || tokenExpiresAt === null) return;
+    let active = true;
+    const refreshDelay = Math.max(tokenExpiresAt - Date.now() - 60_000, 0);
+    const timer = window.setTimeout(() => {
+      void refreshAccessToken(refreshToken)
+        .then((session) => {
+          if (!active) return;
+          setToken(session.accessToken);
+          setRefreshToken(session.refreshToken);
+          setTokenExpiresAt(session.expiresAt);
+        })
+        .catch(() => {
+          if (!active) return;
+          setToken(null);
+          setIdToken(null);
+          setRefreshToken(null);
+          setTokenExpiresAt(null);
+          setSchools([]);
+          setSchoolId("");
+          setMembership(null);
+          setAuthError("Your organization session expired or could not be renewed. Please sign in again.");
+          setAuthState("error");
+        });
+    }, refreshDelay);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [refreshToken, tokenExpiresAt]);
 
   useEffect(() => {
     if (!token) return;
@@ -126,6 +167,8 @@ export default function App() {
     const sessionIdToken = idToken;
     setToken(null);
     setIdToken(null);
+    setRefreshToken(null);
+    setTokenExpiresAt(null);
     setSchools([]);
     setSchoolId("");
     setMembership(null);

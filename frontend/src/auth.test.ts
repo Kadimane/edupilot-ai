@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { completeSignIn, createLogoutUrl, type OidcSession } from "./auth";
+import { completeSignIn, createLogoutUrl, refreshAccessToken, type OidcSession } from "./auth";
 
 const issuer = "https://identity.example/realms/edupilot";
 const settings = {
@@ -38,6 +38,8 @@ describe("OIDC session handling", () => {
         new Response(JSON.stringify({
           access_token: "access-token",
           id_token: "id-token",
+          refresh_token: "refresh-token",
+          expires_in: 300,
           token_type: "Bearer",
         })),
       );
@@ -48,7 +50,12 @@ describe("OIDC session handling", () => {
     expect(firstAttempt).toBe(replayedAttempt);
     const result: OidcSession | null = await firstAttempt;
 
-    expect(result).toEqual({ accessToken: "access-token", idToken: "id-token" });
+    expect(result).toMatchObject({
+      accessToken: "access-token",
+      idToken: "id-token",
+      refreshToken: "refresh-token",
+    });
+    expect(result?.expiresAt).toBeGreaterThan(Date.now());
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[1]?.[1]?.body)).toContain("code_verifier=pkce-verifier");
     expect(window.location.search).toBe("");
@@ -66,6 +73,39 @@ describe("OIDC session handling", () => {
     expect(window.location.search).toBe("");
     expect(sessionStorage.getItem("edupilot.oidc.state")).toBeNull();
     expect(sessionStorage.getItem("edupilot.oidc.verifier")).toBeNull();
+  });
+
+  it("renews an expiring access token with the stored refresh token", async () => {
+    vi.stubEnv("VITE_OIDC_ISSUER", issuer);
+    vi.stubEnv("VITE_OIDC_CLIENT_ID", settings.clientId);
+    vi.stubEnv("VITE_OIDC_AUDIENCE", settings.audience);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({
+          issuer,
+          authorization_endpoint: `${issuer}/protocol/openid-connect/auth`,
+          token_endpoint: `${issuer}/protocol/openid-connect/token`,
+        })),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({
+          access_token: "renewed-access-token",
+          refresh_token: "rotated-refresh-token",
+          expires_in: 300,
+          token_type: "Bearer",
+        })),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await refreshAccessToken("current-refresh-token");
+
+    expect(result).toMatchObject({
+      accessToken: "renewed-access-token",
+      refreshToken: "rotated-refresh-token",
+    });
+    expect(result.expiresAt).toBeGreaterThan(Date.now());
+    expect(String(fetchMock.mock.calls[1]?.[1]?.body)).toContain("grant_type=refresh_token");
+    expect(String(fetchMock.mock.calls[1]?.[1]?.body)).toContain("refresh_token=current-refresh-token");
   });
 
   it("builds a provider logout URL with the session hint and exact return URI", () => {

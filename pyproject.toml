@@ -22,6 +22,7 @@ dependencies = [
 [project.scripts]
 edupilot-provision-school = "edupilot_api.provisioning:main"
 edupilot-provision-user = "edupilot_api.provisioning:provision_user_main"
+edupilot-dev-seed = "edupilot_api.dev_seed:main"
 
 [dependency-groups]
 dev = [

@@ -8,12 +8,22 @@ interface OidcMetadata {
 interface TokenResponse {
   access_token: string;
   token_type: string;
-  id_token: string;
+  id_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
 }
 
 export interface OidcSession {
   accessToken: string;
   idToken: string;
+  refreshToken: string;
+  expiresAt: number;
+}
+
+export interface RefreshedOidcSession {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
 }
 
 interface OidcSettings {
@@ -212,12 +222,76 @@ async function completeSignInCallback(): Promise<OidcSession> {
     token.token_type.toLowerCase() !== "bearer" ||
     !("id_token" in token) ||
     typeof token.id_token !== "string" ||
-    !token.id_token
+    !token.id_token ||
+    !("refresh_token" in token) ||
+    typeof token.refresh_token !== "string" ||
+    !token.refresh_token ||
+    !("expires_in" in token) ||
+    typeof token.expires_in !== "number" ||
+    !Number.isFinite(token.expires_in) ||
+    token.expires_in <= 0
   ) {
-    throw new OidcSetupError("The OIDC provider did not return a valid sign-in session.");
+    throw new OidcSetupError("The OIDC provider did not return a renewable sign-in session.");
   }
   const session = token as TokenResponse;
-  return { accessToken: session.access_token, idToken: session.id_token };
+  return {
+    accessToken: session.access_token,
+    idToken: session.id_token!,
+    refreshToken: session.refresh_token!,
+    expiresAt: Date.now() + session.expires_in! * 1000,
+  };
+}
+
+export async function refreshAccessToken(refreshToken: string): Promise<RefreshedOidcSession> {
+  const settings = oidcSettings();
+  if (!settings) throw new OidcSetupError("OIDC frontend configuration is incomplete.");
+  const metadata = await loadMetadata(settings);
+
+  let response: Response;
+  try {
+    response = await fetch(metadata.token_endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: settings.clientId,
+        refresh_token: refreshToken,
+      }),
+    });
+  } catch {
+    throw new OidcSetupError("Could not reach the organization token endpoint to renew sign-in.");
+  }
+  if (!response.ok) {
+    throw new OidcSetupError(`Organization sign-in renewal failed (${response.status}). Please sign in again.`);
+  }
+
+  const token: unknown = await response.json();
+  if (
+    typeof token !== "object" ||
+    token === null ||
+    !("access_token" in token) ||
+    typeof token.access_token !== "string" ||
+    !token.access_token ||
+    !("token_type" in token) ||
+    typeof token.token_type !== "string" ||
+    token.token_type.toLowerCase() !== "bearer" ||
+    !("expires_in" in token) ||
+    typeof token.expires_in !== "number" ||
+    !Number.isFinite(token.expires_in) ||
+    token.expires_in <= 0
+  ) {
+    throw new OidcSetupError("The organization returned an invalid renewed access token.");
+  }
+  const expiresIn = token.expires_in;
+  const session = token as TokenResponse;
+  return {
+    accessToken: session.access_token,
+    refreshToken:
+      typeof session.refresh_token === "string" && session.refresh_token
+        ? session.refresh_token
+        : refreshToken,
+    expiresAt: Date.now() + expiresIn * 1000,
+  };
 }
 
 export async function beginSignOut(idToken: string): Promise<void> {
